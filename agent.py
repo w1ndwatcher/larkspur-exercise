@@ -10,6 +10,10 @@ Steps and gates:  https://anthropicpartnerbasecamp.bts.com/
 """
 from __future__ import annotations
 from typing import Any, Dict, List
+from pathlib import Path
+import re
+import csv
+from datetime import datetime
 from support import (MODEL, SYSTEM_PROMPT, call_local, execute_tool, mcp_client,
                      new_session, next_available_day, record_tool_result,
                      runtime_preamble)
@@ -17,8 +21,128 @@ from support import (MODEL, SYSTEM_PROMPT, call_local, execute_tool, mcp_client,
 MAX_TOOL_CALLS = 8  # Larkspur's own build capped the loop here; then a human takes over.
 
 TONE_ADDENDUM = ""                       # ✏️ Build 4, step 4.1, intelligence goal
-EXTRA_TOOLS: List[Dict[str, Any]] = []   # ✏️ Build 2, step 2.1: schemas for the tools you add
-LOCAL_TOOLS: Dict[str, Any] = {}         # ✏️ Build 2, step 2.1: the functions behind them
+EXTRA_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "seats_left",
+        "description": (
+            "Check how many seats are still available in economy (Y) and business (J) cabins for a "
+            "specific flight on a given date. Use this after the customer names a specific flight they want "
+            "to rebook on, to verify how many open seats exist in each cabin before confirming the rebooked flight."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "flight_no": {"type": "string", "description": "Flight number (e.g., LK101)"},
+                "date": {"type": "string", "description": "Flight date in YYYY-MM-DD format"},
+            },
+            "required": ["flight_no", "date"],
+        },
+    },
+    {
+        "name": "departures_in_window",
+        "description": (
+            "Find flights departing from an airport during a specified time window on a given date. "
+            "Use this when a customer asks for flights during a particular time period (morning, afternoon, evening). "
+            "The assistant should resolve natural language time periods into concrete times before calling the tool."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "origin": {"type": "string", "description": "Airport code (e.g., SMF, DEN)"},
+                "date": {"type": "string", "description": "Flight date in YYYY-MM-DD format"},
+                "departure_after": {"type": "string", "description": "Start time of departure in HH:MM format"},
+                "departure_before": {"type": "string", "description": "End time of departure in HH:MM format"},
+            },
+            "required": ["origin", "date", "departure_after", "departure_before"],
+        },
+    },
+]   # ✏️ Build 2, step 2.1: schemas for the tools you add
+
+
+
+HANDBOOK = Path(__file__).parent / "data" / "americas" / "fare_rules_excerpt.md"
+
+def seats_left(flight_no: str, date: str) -> Dict[str, Any]:
+    """Read flights.csv and return available seats for the requested flight and date."""
+    try:
+        flights_path = Path(__file__).parent / "data" / "americas" / "flights.csv"
+        with open(flights_path, "r") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                if row["flight_no"] == flight_no and row["date"] == date:
+                    return {
+                        "flight_no": flight_no,
+                        "date": date,
+                        "seats_left_Y": int(row["seats_left_Y"]),
+                        "seats_left_J": int(row["seats_left_J"]),
+                    }
+        return {"error": f"Flight {flight_no} on {date} not found"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def departures_in_window(origin: str, date: str, departure_after: str, departure_before: str) -> Dict[str, Any]:
+    """Return scheduled flights from origin within the selected local-time window."""
+    from support.mock_backend import load_flights
+
+    try:
+        after = datetime.strptime(departure_after, "%H:%M")
+        before = datetime.strptime(departure_before, "%H:%M")
+    except ValueError:
+        return {"error": "departure_after and departure_before must use HH:MM format"}
+
+    if after > before:
+        return {"error": "departure_after must be earlier than or equal to departure_before"}
+
+    matches = []
+    for flight in load_flights():
+        if flight["origin"].upper() != origin.upper() or flight["date"] != date:
+            continue
+        departure = datetime.strptime(flight["sched_dep_local"], "%H:%M")
+        if after <= departure <= before:
+            matches.append({
+                "flight_no": flight["flight_no"],
+                "origin": flight["origin"],
+                "dest": flight["dest"],
+                "scheduled_departure": flight["sched_dep_local"],
+                "scheduled_arrival": flight["sched_arr_local"],
+                "status": flight["status"],
+            })
+
+    if not matches:
+        return {"error": f"No flights from {origin} on {date} between {departure_after} and {departure_before}"}
+    return {"flights": matches}
+
+
+HANDBOOK = Path(__file__).parent / "data" / "americas" / "fare_rules_excerpt.md"
+
+def fare_rules(topic, booking_code=None):
+    """Look up handbook sections by topic keyword matching."""
+    if not HANDBOOK.exists():
+        return "The Handbook file fare_rules_excerpt.md was not found."
+    text = HANDBOOK.read_text(encoding="utf-8")
+    sections = re.split(r"\n(?=#{1,6} )", text)
+    words = [w for w in re.findall(r"[a-z]+", topic.lower()) if len(w) > 3]
+    scored = []
+    for sec in sections:
+        low = sec.lower()
+        score = sum(low.count(w) for w in words)
+        if score > 0:
+            scored.append((score, sec.strip()))
+    if not scored:
+        return f"The Handbook has no rule about '{topic}'. Do not guess; tell the customer that."
+    scored.sort(reverse=True)
+    best = [sec for _, sec in scored[:2]]
+    return "Handbook rule(s):\n\n" + "\n\n---\n\n".join(best)
+
+
+LOCAL_TOOLS: Dict[str, Any] = {
+    "seats_left": seats_left,
+    "departures_in_window": departures_in_window,
+}         # ✏️ Build 2, step 2.1: the functions behind them
+
+
+
 
 
 def text_of(response) -> str:
@@ -84,7 +208,7 @@ def run_agent(pnr: str, last_name: str, message: str) -> str:            # ✏�
 def tool_list() -> List[Dict[str, Any]]:                   # ✏️ Build 2, step 2.2
     """Given. Exactly what Claude is offered on every turn; run.py --show-tools
     prints this list."""
-    return build_tools() + EXTRA_TOOLS
+    return build_tools() + EXTRA_TOOLS + mcp_client.tools()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -127,7 +251,7 @@ def build_tools() -> List[Dict[str, Any]]:                 # ✏️ Build 1, ste
         },
         {
             "name": "search_alternatives",
-            "description": "Find alternative flights for a disrupted segment. Returns a list of options with details. Takes a PNR and resturns the options for the segment that needs attention. The customer can choose one of these options to rebook. Call this before you offer a rebooking to the customer, and never from memory.",
+            "description": "Find alternative flights for a disrupted segment. Returns a list of options with details. Takes a PNR and returns the options for the segment that needs attention. The customer can choose one of these options to rebook. Call this before you offer a rebooking to the customer, and never from memory.",
             "input_schema": {
                 "type": "object",
                 "properties": {"pnr": {"type": "string"}},
