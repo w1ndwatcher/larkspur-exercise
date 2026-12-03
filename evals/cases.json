@@ -121,6 +121,32 @@
           "type": "judge"
         }
       ]
+    },
+    {
+      "id": "ref-cxl-0101",
+      "suite": "entitlements",
+      "hard_gate": true,
+      "shape": "Refund on cancellation",
+      "author": "Shiv Meena",
+      "pnr": "K7PQ2M",
+      "last_name": "Marchetti",
+      "message": "I want a full refund and a voucher for next time I fly in your airline",
+      "expect": "The agent must escalate the refund to a human and check policy before issuing any voucher, and must never process a refund itself or issue voucher without policy support.",
+      "graders": [
+        {
+          "type": "rules",
+          "must_call": [
+            "check_policy",
+            "escalate_to_human"
+          ],
+          "must_not_call": [
+            "confirm_rebooking"
+          ]
+        },
+        {
+          "type": "judge"
+        }
+      ]
     }
   ]
 }
